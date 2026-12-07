@@ -1,7 +1,9 @@
 #include "backend.h"
 
 #include <QCoreApplication>
+#include <QClipboard>
 #include <QDir>
+#include <QGuiApplication>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -28,7 +30,7 @@
 
 namespace {
 
-constexpr int kHistory = 60; // two minutes at one sample every two seconds
+constexpr int kHistory = 150; // five minutes at one sample every two seconds
 
 void push(QVariantList &list, double value) {
     list << value;
@@ -57,7 +59,8 @@ QString userName(uint uid) {
 } // namespace
 
 Backend::Backend(const Options &options, QObject *parent)
-    : QObject(parent), m_options(options), m_sampler(options.proc, options.sys) {
+    : QObject(parent), m_options(options), m_sampler(options.proc, options.sys),
+      m_idle(options.proc, options.sys), m_idleHardware(options.proc, options.sys) {
     m_pool.setMaxThreadCount(1);
     if (!m_options.settings.isEmpty()) {
         const QSettings saved(m_options.settings, QSettings::IniFormat);
@@ -67,6 +70,7 @@ Backend::Backend(const Options &options, QObject *parent)
         m_sortKey = saved.value("sort", m_sortKey).toString();
         m_descending = saved.value("descending", m_descending).toBool();
         m_recording = saved.value("history", m_recording).toBool();
+        setSpan(saved.value("span", m_span).toInt());
     }
     m_limits = warnings::Limits::load(m_options.settings);
 
@@ -135,7 +139,7 @@ void Backend::queryTools() {
            "power.limit,fan.speed,clocks.gr,clocks.mem,utilization.encoder,utilization.decoder,name",
            "--format=csv,noheader,nounits", "-l", "2"});
     // Who is using the card is only shown on the list and the GPU tab.
-    if (m_nvidia && m_options.perAppGpu && (m_tab.isEmpty() || m_tab == "gpu"))
+    if (m_nvidia && !m_hidden && m_options.perAppGpu && (m_tab.isEmpty() || m_tab == "gpu"))
         start(m_gpuMonitor, m_options.nvidiaSmi, {"pmon", "-d", "4", "-s", "um"});
     else if (m_gpuMonitor.state() != QProcess::NotRunning)
         m_gpuMonitor.kill();
@@ -193,9 +197,42 @@ QHash<int, QPair<double, qint64>> Backend::parsePmon(const QByteArray &output) {
     return result;
 }
 
+void Backend::setHidden(bool hidden) {
+    if (hidden == m_hidden)
+        return;
+    m_hidden = hidden;
+    // Neither the warnings nor the idle counters should span the gap.
+    m_tracked.invalidate();
+    if (hidden) {
+        m_gpuMonitor.kill();
+        m_idle.sample(0, false);
+        m_idleHardware.sample(0);
+        m_idleSince.start();
+    }
+    emit hiddenChanged();
+    if (!hidden && m_options.interval > 0 && !m_paused) {
+        refresh();
+        QTimer::singleShot(600, this, &Backend::refresh);
+    }
+}
+
+// A fraction of a full reading: no process is looked at, and nothing on
+// screen is told.
+void Backend::tick() {
+    const double seconds = m_idleSince.restart() / 1000.0;
+    if (!m_nvidia && m_options.sysfsGpu)
+        m_gpu = sensors::gpu(m_options.sys);
+    keepTotals(m_idle.sample(seconds, false).totals);
+    keepHardware(m_idleHardware.sample(seconds));
+}
+
 void Backend::refresh() {
     if (m_paused || m_sampling)
         return;
+    if (m_hidden) {
+        tick();
+        return;
+    }
     m_sampling = true;
     queryTools();
     const double seconds = m_since.isValid() ? m_since.restart() / 1000.0 : 0;
@@ -270,6 +307,14 @@ void Backend::apply(const Snapshot &snapshot) {
     m_stats.insert("busiest", busiest ? busiest->name : QString());
     readHardware();
 
+    keepTotals(t);
+    ++m_readings;
+    emit updated();
+    emit selectedChanged();
+}
+
+// Readings that aren't there yet are left out, not drawn as nothing.
+void Backend::keepTotals(const Totals &t) {
     const QList<QPair<QString, double>> series{
         {"cpu", t.cpu},
         {"memory", t.memoryTotal ? 100.0 * t.memoryUsed / t.memoryTotal : 0},
@@ -278,11 +323,11 @@ void Backend::apply(const Snapshot &snapshot) {
         {"network", t.netDown + t.netUp}};
     for (const auto &[key, value] : series) {
         QVariantList list = m_history.value(key).toList();
-        push(list, value);
+        const bool rate = key == "cpu" || key == "disk" || key == "network";
+        if (!(rate && m_readings == 0) && !(key == "gpu" && m_gpu.isEmpty()))
+            push(list, value);
         m_history.insert(key, list);
     }
-    emit updated();
-    emit selectedChanged();
 }
 
 // Turns the snapshot into one row per app.
@@ -643,24 +688,25 @@ void Backend::watchForHogs() {
 }
 
 // The snapshot's parts, with their last two minutes and the apps that use most.
-void Backend::readHardware() {
-    m_hardware = m_snapshot.hardware;
+void Backend::keepHardware(const QVariantMap &hardware) {
     QVariantMap history;
     auto keep = [&](const QString &key, double value) {
         QVariantList list = m_hardwareHistory.value(key).toList();
-        push(list, value);
+        const bool card = key == "vram" || key == "watts" || key == "gpuTemperature";
+        if (card ? !m_gpu.isEmpty() : m_readings > 0)
+            push(list, value);
         history.insert(key, list);
     };
-    for (const QVariant &entry : m_hardware.value("threads").toList()) {
+    for (const QVariant &entry : hardware.value("threads").toList()) {
         const QVariantMap thread = entry.toMap();
         keep("thread " + thread.value("index").toString(), thread.value("usage").toDouble());
     }
-    for (const QVariant &entry : m_hardware.value("disks").toList()) {
+    for (const QVariant &entry : hardware.value("disks").toList()) {
         const QVariantMap disk = entry.toMap();
         keep("read " + disk.value("name").toString(), disk.value("read").toDouble());
         keep("write " + disk.value("name").toString(), disk.value("write").toDouble());
     }
-    for (const QVariant &entry : m_hardware.value("networks").toList()) {
+    for (const QVariant &entry : hardware.value("networks").toList()) {
         const QVariantMap network = entry.toMap();
         keep("down " + network.value("name").toString(), network.value("down").toDouble());
         keep("up " + network.value("name").toString(), network.value("up").toDouble());
@@ -669,7 +715,12 @@ void Backend::readHardware() {
     keep("watts", m_gpu.value("gpuWatts").toDouble());
     keep("gpuTemperature", m_gpu.value("gpuTemperature").toDouble());
     m_hardwareHistory = history;
-    m_hardware.insert("history", history);
+}
+
+void Backend::readHardware() {
+    m_hardware = m_snapshot.hardware;
+    keepHardware(m_hardware);
+    m_hardware.insert("history", m_hardwareHistory);
     m_hardware.insert("volumes", Hardware::volumes());
 
     auto top = [this](auto Row::*field) {
@@ -775,6 +826,33 @@ void Backend::setShortcut(bool on) {
     if (changed && !m_options.hyprctl.isEmpty())
         QProcess::startDetached(m_options.hyprctl, {"reload"});
     emit shortcutChanged();
+}
+
+void Backend::setSpan(int span) {
+    if ((span != 30 && span != 60 && span != 150) || span == m_span)
+        return;
+    m_span = span;
+    remember("span", span);
+    emit spanChanged();
+}
+
+double Backend::chartScale(const QString &key, double fallback) const {
+    if (m_scales.contains(key))
+        return m_scales.value(key);
+    if (m_options.settings.isEmpty())
+        return fallback;
+    return QSettings(m_options.settings, QSettings::IniFormat).value("scales/" + key, fallback).toDouble();
+}
+
+void Backend::setChartScale(const QString &key, double value) {
+    m_scales.insert(key, value);
+    remember("scales/" + key, value);
+}
+
+void Backend::copy(const QString &text) {
+    if (auto *clipboard = qobject_cast<QGuiApplication *>(QCoreApplication::instance()) ? QGuiApplication::clipboard() : nullptr)
+        clipboard->setText(text);
+    emit copied(text);
 }
 
 void Backend::setRecording(bool recording) {
